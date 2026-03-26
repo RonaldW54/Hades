@@ -1,172 +1,84 @@
-import com.dynamicgateway.views.hadesShell
+package com.dynamicgateway.routes
 
-// 1. UNSERE EIGENEN MODELLE & VIEWS
 import com.dynamicgateway.models.*
 import com.dynamicgateway.views.*
-
-// 2. KTOR SERVER IMPORTS
 import io.ktor.server.application.*
-import io.ktor.server.html.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.sessions.*
+import io.ktor.server.request.*
 import io.ktor.http.*
-
-// 3. KTOR CLIENT IMPORTS (Für den Proxy-Tunnel)
 import io.ktor.client.*
 import io.ktor.client.engine.cio.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
-
-// 4. DATABASE & LOGIK
+import io.ktor.server.html.respondHtml
 import org.jetbrains.exposed.sql.*
-import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
 import org.jetbrains.exposed.sql.transactions.transaction
-import java.time.LocalDateTime
 
-// Globaler HTTP-Client für die Weiterleitung an Microservices
 val proxyClient = HttpClient(CIO)
 
 fun Application.configureDashboardRouting() {
-
-    // Kleiner Debug-Hinweis für das Terminal beim Starten
-    println("🏛️ HADES: Die Pforten des Dashboards werden geöffnet...")
-
     routing {
-
-        /**
-         * GET /dashboard
-         * Liefert die leere Vue.js Shell (Hades 2.0).
-         * Vue übernimmt ab hier die Regie im Browser.
-         */
         get("/dashboard") {
+            call.respondHtml { hadesShell("Hades Portal") }
+        }
+
+        get("/api/hades-init") {
             val session = call.sessions.get<ZerberusSession>()
             if (session == null) {
-                call.respondRedirect("/login")
+                call.respond(HttpStatusCode.Unauthorized) // 401 statt 404!
                 return@get
             }
 
-            // Wir rufen unser Master-Template aus Layout.kt auf
-            call.respondHtml {
-                hadesShell("Hades Portal")
+            val data = transaction {
+                val sRow = UserSessions.selectAll().where { UserSessions.sessionId eq session.id }.singleOrNull()
+                if (sRow == null) return@transaction null
+
+                val uId = sRow[UserSessions.userId]
+                val user = Users.selectAll().where { Users.id eq uId }.single()
+
+                val apps = (UserAppAccess innerJoin Apps).selectAll().where { UserAppAccess.userId eq uId }
+                    .map { AppMenuItem(it[Apps.name], it[Apps.alias], it[UserAppAccess.appRole]) }
+
+                HadesInitPackage(user[Users.username], user[Users.isSiteadmin], mapOf("online" to 1), apps)
             }
+
+            if (data == null) call.respond(HttpStatusCode.Unauthorized)
+            else call.respond(data)
         }
 
-        /**
-         * GET /api/hades-init
-         * Der "Handshake" zwischen Server und Vue.js.
-         * Liefert alle User-Daten, Stats und erlaubten Apps als JSON.
-         */
-        get("/api/hades-init") {
-            val sessionCookie = call.sessions.get<ZerberusSession>()
-            if (sessionCookie == null) {
-                call.respond(HttpStatusCode.Unauthorized)
-                return@get
-            }
+        // Der JSON-Proxy Tunnel
+        post("/proxy/{alias}") {
+            val session = call.sessions.get<ZerberusSession>() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+            val alias = call.parameters["alias"] ?: return@post call.respond(HttpStatusCode.BadRequest)
+            val body = call.receiveText() // Parameter der Shell an die App weitergeben
 
-            val initData = transaction {
-                // 1. Session prüfen & User finden
-                val sessionRow = UserSessions.selectAll()
-                    .where { UserSessions.sessionId eq sessionCookie.id }
-                    .singleOrNull()
-
-                // Check: Session existiert und ist nicht abgelaufen
-                if (sessionRow == null || sessionRow[UserSessions.expiresAt].isBefore(LocalDateTime.now())) {
-                    return@transaction null
-                }
-
-                val userIdFromDb = sessionRow[UserSessions.userId]
-                val userRow = Users.selectAll().where { Users.id eq userIdFromDb }.single()
-
-                // 2. Alle Apps holen, für die dieser User eine Berechtigung hat (Join)
-                val userApps = (UserAppAccess innerJoin Apps)
-                    .selectAll()
-                    .where { (UserAppAccess.userId eq userIdFromDb) and (Apps.isActive eq true) }
-                    .map {
-                        AppMenuItem(
-                            name = it[Apps.name],
-                            alias = it[Apps.alias],
-                            role = it[UserAppAccess.appRole]
-                        )
-                    }
-
-                // 3. Globale Statistiken zusammenstellen
-                val stats = mapOf(
-                    "onlineUsers" to UserSessions.selectAll().count().toInt(),
-                    "totalApps" to Apps.selectAll().count().toInt()
-                )
-
-                // 4. Das Paket schnüren (Klasse aus models/DTOs.kt)
-                HadesInitPackage(
-                    username = userRow[Users.username],
-                    isSiteadmin = userRow[Users.isSiteadmin],
-                    globalStats = stats,
-                    apps = userApps
-                )
-            }
-
-            if (initData == null) {
-                call.respond(HttpStatusCode.Unauthorized)
-            } else {
-                call.respond(initData) // Automatisches JSON via ContentNegotiation
-            }
-        }
-
-        /**
-         * GET /proxy/{alias}
-         * Der Tunnel zu den Microservices. Hades injiziert hier die Header.
-         */
-        get("/proxy/{alias}") {
-            val session = call.sessions.get<ZerberusSession>() ?: return@get call.respond(HttpStatusCode.Unauthorized)
-            val alias = call.parameters["alias"] ?: return@get call.respond(HttpStatusCode.BadRequest)
-
-            // 1. Zieldaten UND User-ID aus der DB holen
-            // Wir nutzen ein Pair (oder Triple), um mehrere Werte aus der transaction zu "retten"
-            val result = transaction {
-                val sessionRow = UserSessions.selectAll()
-                    .where { UserSessions.sessionId eq session.id }
-                    .singleOrNull() ?: return@transaction null
-
-                val uid = sessionRow[UserSessions.userId] // Hier ist die ID noch im Scope
-
-                val appData = (UserAppAccess innerJoin Apps)
-                    .selectAll()
+            val target = transaction {
+                val uid = UserSessions.selectAll().where { UserSessions.sessionId eq session.id }.single()[UserSessions.userId]
+                (UserAppAccess innerJoin Apps).selectAll()
                     .where { (UserAppAccess.userId eq uid) and (Apps.alias eq alias) }
-                    .map { it[Apps.internalUrl] to it[UserAppAccess.appRole] }
-                    .singleOrNull()
+                    .map { it[Apps.internalUrl] to it[UserAppAccess.appRole] }.singleOrNull()
+            } ?: return@post call.respond(HttpStatusCode.Forbidden)
 
-                // Wir geben beides nach draußen: (ID, (URL, Rolle))
-                if (appData != null) uid.value to appData else null
-            }
-
-            // 2. Check ob Zugriff erlaubt
-            if (result == null) {
-                call.respond(HttpStatusCode.Forbidden, "Zugriff verweigert")
-                return@get
-            }
-
-            // Jetzt sind die Variablen hier draußen verfügbar!
-            val (userIdInt, appInfo) = result
-            val (targetUrl, role) = appInfo
-
-            // 3. AUDIT LOG (Jetzt kennt er die userIdInt!)
-            com.dynamicgateway.services.AuditService.log(
-                uId = userIdInt,
-                act = "APP_ACCESS",
-                det = "Zugriff auf: $alias",
-                ip = call.request.local.remoteHost
-            )
-
-            // 4. Proxy-Aufruf (Request weiterleiten)
             try {
-                val response = proxyClient.get(targetUrl) {
-                    header("X-User-Id", "User-$userIdInt")
-                    header("X-App-Role", role)
+                val response = proxyClient.post(target.first) {
+                    header("X-User-Id", "User-${session.id}")
+                    header("X-App-Role", target.second)
+                    setBody(body)
+                    contentType(ContentType.Application.Json)
                 }
-                call.respondText(response.bodyAsText(), contentType = ContentType.Text.Html)
+                call.respondText(response.bodyAsText(), ContentType.Application.Json)
             } catch (e: Exception) {
-                call.respond(HttpStatusCode.ServiceUnavailable, "App $alias antwortet nicht.")
+                call.respond(HttpStatusCode.ServiceUnavailable, mapOf("main" to "Dienst offline"))
             }
+        }
+
+        // Interne Log-API für Microservices
+        post("/api/internal/log") {
+            val req = call.receive<Map<String, String>>()
+            // Logik für AuditService hier...
+            call.respond(HttpStatusCode.OK)
         }
     }
 }

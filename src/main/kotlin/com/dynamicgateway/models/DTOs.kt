@@ -16,3 +16,17 @@ data class HadesInitPackage(
     val globalStats: Map<String, Int>,
     val apps: List<AppMenuItem>
 )
+@Serializable
+data class AdminUserListEntry(
+    val id: Int,
+    val username: String,
+    val isConfirmed: Boolean,
+    val isActive: Boolean
+)
+
+@Serializable
+data class AdminAuditEntry(
+    val time: String,
+    val user: String,
+    val action: String
+)
