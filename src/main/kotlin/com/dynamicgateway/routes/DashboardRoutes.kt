@@ -15,70 +15,105 @@ import io.ktor.client.statement.*
 import io.ktor.server.html.respondHtml
 import org.jetbrains.exposed.sql.*
 import org.jetbrains.exposed.sql.transactions.transaction
+import kotlinx.serialization.json.*
 
-val proxyClient = HttpClient(CIO)
+private var proxyClient: HttpClient? = null
 
 fun Application.configureDashboardRouting() {
+    if (proxyClient == null) proxyClient = HttpClient(CIO)
+
     routing {
-        get("/dashboard") {
-            call.respondHtml { hadesShell("Hades Portal") }
-        }
+        get("/dashboard") { call.respondHtml { hadesShell("Hades Portal") } }
 
-        get("/api/hades-init") {
+        post("/api/hades-init") {
             val session = call.sessions.get<ZerberusSession>()
-            if (session == null) {
-                call.respond(HttpStatusCode.Unauthorized) // 401 statt 404!
-                return@get
-            }
-
             val data = transaction {
-                val sRow = UserSessions.selectAll().where { UserSessions.sessionId eq session.id }.singleOrNull()
-                if (sRow == null) return@transaction null
+                val cmsMenu = CmsContent.selectAll()
+                    .where { (CmsContent.showInMenu eq true) and (if (session == null) CmsContent.visibilityLevel eq "PUBLIC" else Op.TRUE) }
+                    .orderBy(CmsContent.menuOrder to SortOrder.ASC)
+                    .map { AppMenuItem(it[CmsContent.title], "cms_${it[CmsContent.contentKey]}", "guest") }
 
-                val uId = sRow[UserSessions.userId]
-                val user = Users.selectAll().where { Users.id eq uId }.single()
+                if (session == null) {
+                    val publicApps = listOf(
+                        AppMenuItem("🏠 Startseite", "public_home", "guest"),
+                        AppMenuItem("🔑 Anmelden", "ui_login", "guest"),
+                        AppMenuItem("📝 Mitglied werden", "ui_register", "guest")
+                    ) + cmsMenu
+                    HadesInitPackage("Gast", false, mapOf("online" to 0), publicApps)
+                } else {
+                    val sRow = UserSessions.selectAll().where { UserSessions.sessionId eq session.id }.singleOrNull() ?: return@transaction null
+                    val uIdRaw = sRow[UserSessions.userId].value
+                    val user = Users.selectAll().where { Users.id eq uIdRaw }.single()
+                    val isSiteAdmin = user[Users.isSiteadmin]
 
-                val apps = (UserAppAccess innerJoin Apps).selectAll().where { UserAppAccess.userId eq uId }
-                    .map { AppMenuItem(it[Apps.name], it[Apps.alias], it[UserAppAccess.appRole]) }
-
-                HadesInitPackage(user[Users.username], user[Users.isSiteadmin], mapOf("online" to 1), apps)
+                    // ARCHITEKTUR-CHECK: SiteAdmin sieht ALLES, User nur seine Gruppen-Apps
+                    val apps = if (isSiteAdmin) {
+                        Apps.selectAll().where { Apps.isActive eq true }
+                            .map { AppMenuItem(it[Apps.name], it[Apps.alias], "admin") }
+                    } else {
+                        UserGroupMembership
+                            .innerJoin(AppGroupAccess innerJoin Apps)
+                            .slice(Apps.name, Apps.alias, AppGroupAccess.appRole)
+                            .selectAll()
+                            .where { (UserGroupMembership.userId eq uIdRaw) and (Apps.isActive eq true) }
+                            .map { AppMenuItem(it[Apps.name], it[Apps.alias], it[AppGroupAccess.appRole]) }
+                            .distinctBy { it.alias }
+                    }
+                    HadesInitPackage(user[Users.username], isSiteAdmin, mapOf("online" to 1), apps + cmsMenu)
+                }
             }
-
-            if (data == null) call.respond(HttpStatusCode.Unauthorized)
-            else call.respond(data)
+            if (data == null) call.respond(HttpStatusCode.Unauthorized) else call.respond(data)
         }
 
-        // Der JSON-Proxy Tunnel
-        post("/proxy/{alias}") {
+        post("/proxy/{alias}/{path...}") {
             val session = call.sessions.get<ZerberusSession>() ?: return@post call.respond(HttpStatusCode.Unauthorized)
             val alias = call.parameters["alias"] ?: return@post call.respond(HttpStatusCode.BadRequest)
-            val body = call.receiveText() // Parameter der Shell an die App weitergeben
+            val subPath = call.parameters.getAll("path")?.joinToString("/") ?: ""
+
+            val targetAlias = if (alias.startsWith("cms_")) "clio" else alias
+
+            // FIX: rawBody wird jetzt korrekt eingelesen
+            val rawBody = call.receiveText().ifEmpty { "{}" }
+
+            // appAlias sicher injizieren, damit Olympus das Zielmodul erkennt
+            val jsonElement = Json.parseToJsonElement(rawBody).jsonObject.toMutableMap()
+            jsonElement["appAlias"] = JsonPrimitive(targetAlias)
+            if (!jsonElement.containsKey("action")) jsonElement["action"] = JsonPrimitive("init")
+            val finalBody = JsonObject(jsonElement).toString()
 
             val target = transaction {
-                val uid = UserSessions.selectAll().where { UserSessions.sessionId eq session.id }.single()[UserSessions.userId]
-                (UserAppAccess innerJoin Apps).selectAll()
-                    .where { (UserAppAccess.userId eq uid) and (Apps.alias eq alias) }
-                    .map { it[Apps.internalUrl] to it[UserAppAccess.appRole] }.singleOrNull()
+                val sRow = UserSessions.selectAll().where { UserSessions.sessionId eq session.id }.singleOrNull() ?: return@transaction null
+                val uIdRaw = sRow[UserSessions.userId].value
+                val user = Users.selectAll().where { Users.id eq uIdRaw }.single()
+
+                // ARCHITEKTUR-CHECK: SiteAdmin Bypass für den Proxy (Hybrid-Ansatz)
+                if (user[Users.isSiteadmin]) {
+                    Apps.selectAll().where { Apps.alias eq targetAlias }
+                        .firstOrNull()?.let { it[Apps.internalUrl] to "admin" }
+                } else {
+                    UserGroupMembership
+                        .innerJoin(AppGroupAccess innerJoin Apps)
+                        .slice(Apps.internalUrl, AppGroupAccess.appRole)
+                        .selectAll()
+                        .where { (UserGroupMembership.userId eq uIdRaw) and (Apps.alias eq targetAlias) }
+                        .firstOrNull()?.let { it[Apps.internalUrl] to it[AppGroupAccess.appRole] }
+                }
             } ?: return@post call.respond(HttpStatusCode.Forbidden)
 
+            val baseUrl = if (target.first.endsWith("/")) target.first else "${target.first}/"
+            val finalUrl = if (subPath.isEmpty()) baseUrl else "$baseUrl$subPath"
+
             try {
-                val response = proxyClient.post(target.first) {
+                val response = proxyClient?.post(finalUrl) {
                     header("X-User-Id", "User-${session.id}")
                     header("X-App-Role", target.second)
-                    setBody(body)
+                    setBody(finalBody)
                     contentType(ContentType.Application.Json)
                 }
-                call.respondText(response.bodyAsText(), ContentType.Application.Json)
+                call.respondText(response?.bodyAsText() ?: "{}", ContentType.Application.Json)
             } catch (e: Exception) {
-                call.respond(HttpStatusCode.ServiceUnavailable, mapOf("main" to "Dienst offline"))
+                call.respond(HttpStatusCode.OK, "{\"main\": \"Dienst '$alias' zurzeit nicht erreichbar.\"}")
             }
-        }
-
-        // Interne Log-API für Microservices
-        post("/api/internal/log") {
-            val req = call.receive<Map<String, String>>()
-            // Logik für AuditService hier...
-            call.respond(HttpStatusCode.OK)
         }
     }
 }

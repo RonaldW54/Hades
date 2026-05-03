@@ -1,49 +1,86 @@
 :root {
     --primary: #2a5298;
+    --primary-hover: #1e3c72;
     --bg: #f4f7f6;
+    --danger: #dc3545;
+    --success: #28a745;
     --header-h: 60px;
     --footer-h: 35px;
 }
 
-body, html {
-    margin: 0; padding: 0; height: 100vh; width: 100vw;
-    font-family: 'Segoe UI', sans-serif; overflow: hidden;
-}
+body, html { margin: 0; padding: 0; height: 100vh; width: 100vw; font-family: 'Segoe UI', sans-serif; overflow: hidden; background: var(--bg); }
 
+/* Shell Layout */
 .hades-grid {
     display: grid;
-    grid-template-areas:
-        "header header header"
-        "side main stats"
-        "footer footer footer";
-    grid-template-columns: 250px 1fr 250px;
+    grid-template-areas: "header header header" "side main stats" "footer footer footer";
+    grid-template-columns: 260px 1fr 260px;
     grid-template-rows: var(--header-h) 1fr var(--footer-h);
     height: 100vh;
-    box-sizing: border-box;
 }
 
-.zone-header {
-    grid-area: header; background: var(--primary); color: white;
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 0 20px; box-shadow: 0 2px 5px rgba(0,0,0,0.2); z-index: 10;
-}
-
-.zone-side { grid-area: side; background: white; border-right: 1px solid #ddd; padding: 15px; overflow-y: auto; }
-.zone-main { grid-area: main; padding: 25px; overflow-y: auto; background: var(--bg); }
+.zone-header { grid-area: header; background: var(--primary); color: white; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; box-shadow: 0 2px 5px rgba(0,0,0,0.2); z-index: 100; }
+.zone-header strong { font-size: 1.4em; text-transform: uppercase; letter-spacing: 1px; }
+.zone-side { grid-area: side; background: white; border-right: 1px solid #ddd; padding: 15px; display: flex; flex-direction: column; overflow-y: auto; }
+.zone-main { grid-area: main; padding: 25px; overflow-y: auto; }
 .zone-stats { grid-area: stats; background: #f9f9f9; border-left: 1px solid #ddd; padding: 15px; }
-.zone-footer {
-    grid-area: footer; background: white; border-top: 1px solid #ddd;
-    text-align: center; font-size: 0.75em; line-height: var(--footer-h); color: #666;
-}
+.zone-footer { grid-area: footer; background: white; border-top: 1px solid #ddd; text-align: center; font-size: 0.75em; line-height: var(--footer-h); color: #666; }
 
-.app-card {
-    padding: 12px; border: 1px solid #eee; margin-bottom: 8px;
-    cursor: pointer; border-radius: 6px; background: white;
-    border-left: 4px solid var(--primary); transition: transform 0.1s;
-}
+/* UI Elemente */
+.app-card { padding: 12px; border: 1px solid #eee; margin-bottom: 8px; cursor: pointer; border-radius: 6px; background: white; border-left: 4px solid var(--primary); transition: transform 0.1s; }
 .app-card:hover { transform: translateX(4px); background: #f0f4f8; }
+.btn-primary { background: var(--primary); color: white; border: none; padding: 10px 20px; border-radius: 4px; cursor: pointer; font-weight: bold; width: 100%; }
 
-.admin-btn {
-    width: 100%; padding: 10px; background: #333; color: white;
-    border: none; border-radius: 4px; cursor: pointer; margin-top: 20px;
+/* Messaging & Modals */
+.hades-toast-container { position: fixed; bottom: 20px; right: 20px; z-index: 10000; display: flex; flex-direction: column; gap: 10px; }
+.hades-toast { background: #333; color: white; padding: 12px 20px; border-radius: 6px; box-shadow: 0 5px 15px rgba(0,0,0,0.3); border-left: 5px solid var(--primary); min-width: 200px; animation: slideIn 0.3s ease-out; }
+.hades-modal-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.6); z-index: 9000; display: flex; align-items: center; justify-content: center; }
+.hades-modal { background: white; padding: 25px; border-radius: 12px; box-shadow: 0 20px 50px rgba(0,0,0,0.5); max-width: 500px; width: 90%; text-align: center; }
+
+/* Login Box (Zentriert) */
+.public-wrapper { display: flex; align-items: center; justify-content: center; height: 100vh; width: 100vw; background: linear-gradient(135deg, #1e3c72 0%, #2a5298 100%); }
+.login-box { background: white; padding: 40px; border-radius: 12px; box-shadow: 0 15px 35px rgba(0,0,0,0.3); width: 320px; text-align: center; }
+
+@keyframes slideIn { from { transform: translateX(100%); } to { transform: translateX(0); } }
+
+/* Das Fenster-Gehäuse */
+.floating-window {
+    position: fixed; /* Ganz wichtig: Macht das Fenster schwebend */
+    background: white;
+    border-radius: 8px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid #ccc;
+    min-width: 300px;
+}
+
+/* Die Titelleiste zum Anfassen */
+.window-header {
+    background: #2c3e50;
+    color: white;
+    padding: 10px 15px;
+    cursor: move; /* Zeigt die Verschiebe-Hand an */
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    user-select: none; /* Verhindert, dass Text beim Ziehen markiert wird */
+}
+
+.window-header button {
+    background: #e74c3c;
+    border: none;
+    color: white;
+    border-radius: 4px;
+    padding: 2px 8px;
+    cursor: pointer;
+}
+
+/* Der Inhaltsbereich */
+.window-body {
+    padding: 20px;
+    overflow-y: auto;
+    max-height: 80vh;
+    color: #333;
 }

@@ -4,65 +4,38 @@ import com.dynamicgateway.models.*
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import io.ktor.server.config.*
-import org.jetbrains.exposed.sql.*
+import org.jetbrains.exposed.sql.Database
+import org.jetbrains.exposed.sql.SchemaUtils
 import org.jetbrains.exposed.sql.transactions.transaction
-import at.favre.lib.crypto.bcrypt.BCrypt
-import java.time.LocalDateTime
 
 object DatabaseFactory {
     fun init(config: ApplicationConfig) {
-        // 1. Verbindungseinstellungen aus der application.conf laden
-        val dbConfig = HikariConfig().apply {
-            driverClassName = "org.mariadb.jdbc.Driver"
-            jdbcUrl = config.property("storage.jdbcURL").getString()
-            username = config.property("storage.user").getString()
-            password = config.property("storage.password").getString()
-            maximumPoolSize = 3
-            isAutoCommit = false
-            transactionIsolation = "TRANSACTION_REPEATABLE_READ"
+        val driverClassName = "org.mariadb.jdbc.Driver"
+        val jdbcURL = config.property("storage.jdbcURL").getString()
+        val user = config.property("storage.user").getString()
+        val password = config.property("storage.password").getString()
+
+        val connectionPool = HikariDataSource(HikariConfig().apply {
+            this.driverClassName = driverClassName
+            this.jdbcUrl = jdbcURL
+            this.username = user
+            this.password = password
+            this.maximumPoolSize = 3
+            this.isAutoCommit = false
+            this.transactionIsolation = "TRANSACTION_REPEATABLE_READ"
             validate()
-        }
+        })
 
-        // 2. Den Connection-Pool bei Exposed registrieren
-        val dataSource = HikariDataSource(dbConfig)
-        Database.connect(dataSource)
+        Database.connect(connectionPool)
 
-        // 3. Die Datenbank-Struktur und Initialdaten verwalten
         transaction {
-            // SCHRITT A: Tabellen erstellen (Der Bauplan)
-            // createMissingTablesAndColumns prüft jede Tabelle einzeln.
-            SchemaUtils.createMissingTablesAndColumns(
-                Users,
-                UserProfiles,
-                PasswordTokens,
-                Apps,
-                UserAppAccess,
-                ActivityLogs,
-                UserSessions
+            // Initialisiert alle Tabellen-Objekte aus Models.kt
+            SchemaUtils.create(
+                Users, UserProfiles, UserSessions, Apps,
+                UserGroups, UserGroupMembership, AppGroupAccess,
+                ActivityLogs, PasswordTokens, UserAppAccess,
+                ProfileFieldDefinitions, CmsContent, EditorConfigs
             )
-
-            // SCHRITT B: Initial-User (Master-Admin) anlegen, falls die DB leer ist
-            if (Users.selectAll().empty()) {
-                val adminPasswordHash = BCrypt.withDefaults().hashToString(12, "admin123".toCharArray())
-
-                // Den technischen User für Zerberus anlegen
-                val adminId = Users.insertAndGetId {
-                    it[username] = "admin"
-                    it[password] = adminPasswordHash
-                    it[isConfirmed] = true  // Admin muss sich nicht selbst freischalten
-                    it[isActive] = true
-                    it[isSiteadmin] = true  // Er bekommt den roten Balken
-                }
-
-                // Das menschliche Profil für Hades anlegen (1:1 Beziehung)
-                UserProfiles.insert {
-                    it[userId] = adminId
-                    it[email] = "admin@zerberus.local"
-                    it[fullName] = "System Administrator"
-                }
-
-                println("⚠️ SYSTEM-CHECK: Master-Admin wurde erfolgreich angelegt.")
-            }
         }
     }
 }
